@@ -4,9 +4,9 @@
  * Add an attribute for multiple choice questions too remove irrelevant answers
  *
  * @author Jurgen Doll
- * @copyright 2024
+ * @copyright 2024-2026
  * @license GPL
- * @version 1.0.0
+ * @version 2.0.0
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -73,7 +73,7 @@ class removeIrrelevantAnswers extends PluginBase
     }
 
     /**
-     * Using beforeRenderQuestion event to remove irrelevant subquestions
+     * Using beforeQuestionRender event to remove irrelevant subquestions
      */
     public function removeIrrelevantAnswersInList()
     {
@@ -83,7 +83,15 @@ class removeIrrelevantAnswers extends PluginBase
 
         $aAttributes = QuestionAttribute::model()->getQuestionAttributes( $oEvent->get("qid") );
 
-        if ( ! $aAttributes["removeIrrelevantAnswers"] ) return;
+        if ( empty( $aAttributes["removeIrrelevantAnswers"] ) ) return;
+
+        // With deletenonvalues off LimeSurvey keeps irrelevant answers, but the comment of a removed
+        // type P row would be lost (tested with 7.16.0), so in that case leave those rows hidden.
+        if ( $oEvent->get("type") == "P" && ! App()->getConfig("deletenonvalues") ) return;
+
+        $aRowIds = $this->getIrrelevantRowIds( $oEvent->get("surveyId"), $oEvent->get("qid") );
+
+        if ( ! $aRowIds ) return;
 
         // Convert HTML string fragment to HTML Document
         $dom = new \toolsDomDocument\SmartDOMDocument();
@@ -92,19 +100,49 @@ class removeIrrelevantAnswers extends PluginBase
         $xpath = new DOMXpath( $dom );
         $changed = false;
 
-        // Find <li> elements that have a class attribute containing ls-irrelevant
-        foreach ( $xpath->query("//li[contains(@class, 'ls-irrelevant')]") as $item )
+        foreach ( $aRowIds as $sRowId )
         {
-            $item->parentNode->removeChild( $item );
-            $changed = true;
+            foreach ( $xpath->query("//li[@id='" . $sRowId . "']") as $item )
+            {
+                $item->parentNode->removeChild( $item );
+                $changed = true;
+            }
         }
 
-        if ( $changed )
+        // Converting HTML Document back to string fragment
+        if ( $changed ) $oEvent->set( "answers", $dom->saveHTMLExact() );
+    }
+
+    /**
+     * Get the HTML ids of the subquestion rows that are irrelevant and will stay so while the current page is shown.
+     *
+     * The rows of types P and Q aren't marked as irrelevant in the HTML, so ask the ExpressionManager instead.
+     * Rows whose relevance depends on an answer on the current page are skipped, because once removed
+     * they couldn't be shown again when that answer changes.
+     */
+    private function getIrrelevantRowIds( $iSurveyId, $iQid )
+    {
+        // Same restriction as QuestionBaseRenderer::isRowStaticallyHidden(): without it answers of removed rows are lost
+        if ( App()->getConfig("emcache_cache_qanda") ) return array();
+
+        $oSession = \LimeSurvey\Models\Services\SurveySessionState::forSurvey( (int) $iSurveyId );
+        $aFields = array( "Q" . $iQid . "_Cother" );
+        $aRowIds = array();
+
+        foreach ( Question::model()->findAllByAttributes( array( "parent_qid" => $iQid ) ) as $oSubquestion )
         {
-            // Converting HTML Document back to string fragment and removing dangling comments
-            $comments = "/\s+<!-- Row \d+ -->\s+<!-- answer_row -->\s+<!-- end of answer_row -->\s/m";
-            $oEvent->set( "answers", preg_replace( $comments, "", $dom->saveHTMLExact() ) );
+            $aFields[] = "Q" . $iQid . "_S" . $oSubquestion->qid;
         }
+
+        foreach ( $aFields as $sField )
+        {
+            if ( ! $oSession->getRelevance( $sField, true ) && LimeExpressionManager::isSubQuestionRelevanceStatic( $iQid, $sField ) )
+            {
+                $aRowIds[] = "javatbd" . $sField;
+            }
+        }
+
+        return $aRowIds;
     }
 
 }
